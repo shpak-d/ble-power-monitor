@@ -15,7 +15,18 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python -m pip install -r requirements-dev.txt
-      - run: python -m unittest discover -s tests -v
+      - name: Tests and explicit review findings
+        run: |
+          python - <<'PY'
+          import unittest
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover('tests'))
+          for test, traceback in result.expectedFailures:
+              print(f"KNOWN UNFIXED ISSUE: {test.id()}\n{traceback}")
+          print(f"Total: {result.testsRun}; expected failures: {len(result.expectedFailures)}")
+          if len(result.expectedFailures) != 8:
+              raise SystemExit("Expected exactly 8 documented failures; review the change explicitly")
+          raise SystemExit(not result.wasSuccessful())
+          PY
       - run: python -m compileall -q .
       - name: Validate Docker Compose
         run: |

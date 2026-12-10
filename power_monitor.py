@@ -62,7 +62,7 @@ class PowerMonitor:
         return self._change(State.UNKNOWN, mono, utc, mono, utc, "scanner_error", False)
 
     def packet(self, mono: float, utc: datetime, sequence: int) -> Transition | None:
-        """sequence identifies a new accepted observation, not a physical packet."""
+        """sequence is assigned by the source only to a fresh advertisement signal."""
         if not self.healthy or sequence <= self._last_sequence:
             return None
         if self.last_packet_mono is not None and mono <= self.last_packet_mono:

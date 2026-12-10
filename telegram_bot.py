@@ -188,12 +188,11 @@ class TelegramBot:
                     f"Сканер: {d['scanner']}\nОстанній пакет: {local_time(d['last_at'], self.config.zone)}\n"
                     f"Час від пакета: {duration(d['age'])}\nОстанній RSSI: {rssi(d['rssi'])}\n"
                     f"RSSI за годину min/max/avg: {rssi(d['min'])} / {rssi(d['max'])} / {rssi(d['average'])}\n"
-                    f"BLE-спостережень за хвилину: {d['minute_count']}\nМаксимальна пауза за годину: {d['max_gap']:.1f} с\n"
+                    f"Пакетів за хвилину: {d['minute_count']}\nМаксимальна пауза за годину: {d['max_gap']:.1f} с\n"
                     f"Помилок сканування: {d['errors']}\nУ черзі доставок: {await self.db.queue_size()}\n"
-                    f"Остання помилка: {d['last_error'] or 'немає'}\n"
                     f"Час роботи: {duration(mono-self.started)}\nMAC маячка: {d['mac'] or 'невідомо'}\n"
                     f"Очікуваний MAC (діагностика): {self.config.beacon_mac}\n"
-                    "RSSI-буфер: останні 20000 спостережень, не більше години.")
+                    "RSSI-буфер: останні 20000 пакетів, не більше години.")
         return "Невідома команда. /help"
 
     async def handle_update(self, update):
