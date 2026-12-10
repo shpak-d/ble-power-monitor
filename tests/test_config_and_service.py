@@ -45,6 +45,8 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("network_mode", service)
         self.assertNotIn("devices", service)
         self.assertEqual(service["cap_drop"], ["ALL"])
+        self.assertEqual(service["security_opt"], ["no-new-privileges:true", "apparmor:unconfined"])
+        self.assertTrue(service["read_only"])
         self.assertIn("/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro", service["volumes"])
 
     def test_health_does_not_depend_on_power(self):

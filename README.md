@@ -10,7 +10,7 @@ ESP32-C3 iBeacon. Працює на Linux із BlueZ, записує істор�
 | Модуль | Призначення |
 | --- | --- |
 | `power_monitor.py` | Незалежний автомат ON / OFF / UNKNOWN; без сторонніх бібліотек, I/O і Telegram |
-| `ble_monitor.py` | Bleak, свіжі сигнали BlueZ D-Bus, повторні спроби сканування, RSSI-буфер і симуляція |
+| `ble_monitor.py` | Bleak detection_callback, захист від кешованих callbacks, контроль D-Bus, RSSI-буфер і симуляція |
 | `database.py` | SQLite WAL, транзакції, періоди станів, відключення та постійна черга доставок |
 | `telegram_bot.py` | Невеликий async HTTP-клієнт Bot API, команди, inline-меню та доставка черги |
 | `config.py` | Читання `.env` та перевірка параметрів без виведення токена |
@@ -27,11 +27,24 @@ OFF визначається після 45 секунд без сигналу з
 Після помилки Bluetooth стан стає UNKNOWN; після відновлення сканера визначення
 починається повторно з таким самим періодом спостереження.
 
-Маячок визначається за Apple Manufacturer ID `0x004C`, iBeacon prefix `02 15`, UUID,
-Major і Minor. MAC маячка потрібен лише для діагностики. `GetManagedObjects` служить
-тільки для пошуку адаптера. Дані з цього кешу й RSSI-only/Connected-only оновлення
-не зараховуються як пакети: потрібен **живий сигнал D-Bus із ManufacturerData**.
-Ідентичний payload у двох окремих рекламних сигналах є двома новими повідомленнями.
+Маячок перевіряється в стандартному `BleakScanner.detection_callback` за MAC,
+Apple Manufacturer ID `0x004C`, iBeacon prefix `02 15`, UUID, Major і Minor.
+Зараховані callbacks мають інтервал щонайменше 0,3 секунди. Ідентичний iBeacon
+payload у різних рекламних спостереженнях є нормальним і не відкидається.
+**Один callback не дорівнює одному фізичному BLE-пакету.** Значення в `/debug`
+є кількістю зарахованих спостережень, а не виміром швидкості радіопакетів.
+
+`GetManagedObjects` використовується для пошуку адаптера; кешовані пристрої з нього
+не передаються в автомат станів. Bleak може викликати callback і на зміну
+`Connected` чи іншої службової властивості, підставивши старі ManufacturerData.
+Тому D-Bus-спостерігач додатково позначає **лише факт живого оновлення** RSSI,
+TxPower або рекламних властивостей потрібного пристрою. Він не декодує маячок
+і не замінює callback-приймач. Таке оновлення дозволяє зарахувати щонайбільше один
+callback, отриманий не більш ніж за 2 секунди до/після нього; порядок доставки
+двома D-Bus-з'єднаннями може відрізнятися. Саме оновлення без callback не змінює
+стан. Старі callbacks після відновлення сканера та службові зміни без радіоданих
+ігноруються. Попередній окремий приймач лише ManufacturerData видалено:
+RSSI-only оновлення тепер теж підтверджують актуальний callback.
 
 Тайм-аути й тривалості поточного стану використовують monotonic; історія — UTC.
 Час OFF приблизно прив'язаний до останнього пакета, ON — до першого пакета серії
@@ -53,14 +66,24 @@ docker compose version
 git clone https://github.com/shpak-d/ble-power-monitor.git
 cd ble-power-monitor
 cp .env.example .env
-mkdir -p data backups
-chmod 700 data backups
+mkdir -p backups
+chmod 700 backups
+sudo mkdir -p data
+sudo chown -R root:root data
+sudo chmod 700 data
 chmod 600 .env
 ```
 
 Адаптер CSR8510A10 з MAC `00:1A:7D:DA:71:13` має бути вже увімкнений на хості.
 Не вимикайте його й не перезапускайте Bluetooth заради цього сервісу: він спільний
 із Home Assistant. Сервіс не виконує pairing, connect, rfkill або reset адаптера.
+
+`data` має належати UID 0: контейнер працює від root, але `cap_drop: ALL` прибирає
+можливість обходити звичайні файлові дозволи через `CAP_DAC_OVERRIDE`.
+Тому створений користувачем каталог із режимом 700 спричиняє `PermissionError`
+і перезапуски. Команда `chown -R` вище стосується **лише каталогу даних цього
+сервісу**, включно з наявними файлами SQLite; історія при цьому не видаляється.
+Для rootless Docker/remapped UID власника потрібно узгоджувати окремо.
 
 ## Telegram і .env
 
@@ -85,7 +108,7 @@ Telegram-акаунта. Решта команд перевіряють дозв
 | --- | --- |
 | `TZ` | `Europe/Kyiv`, календарна статистика і час повідомлень |
 | `BLE_ADAPTER_MAC` | `00:1A:7D:DA:71:13`, адаптер вибирається за MAC, не за номером hci |
-| `BEACON_MAC` | `3C:0F:02:A5:4C:8A`, діагностика |
+| `BEACON_MAC` | `3C:0F:02:A5:4C:8A`, обов'язкова перевірка в callback |
 | `BEACON_UUID` | `b62a7521-48d3-4e91-a683-10c82056e902` |
 | `BEACON_MAJOR`, `BEACON_MINOR` | `1`, `1` |
 | `POWER_OFF_TIMEOUT_SECONDS` | `45` |
@@ -118,10 +141,10 @@ docker compose exec ble-power-monitor python healthcheck.py
 
 Команди: `/start`, `/help`, `/status`, `/today`, `/week`, `/month`, `/history`, `/debug`.
 Inline-меню: стан, сьогодні, тиждень, місяць, історія. `/debug` показує стан адаптера
-та сканера, останній пакет, RSSI min/max/avg, кількість пакетів за хвилину, максимальну
-паузу, помилки сканування, чергу доставок і uptime. Буфер обмежено 20000 пакетами
-та однією годиною; якщо RSSI у сигналі відсутній, використовується останній RSSI цього
-пристрою в поточному сеансі. Втрата сигналу та відсутність інтернету самі собою
+та сканера, останнє спостереження, RSSI min/max/avg, кількість спостережень за хвилину,
+максимальну паузу, лічильник та безпечний опис останньої помилки, чергу доставок
+і uptime. Буфер обмежено 20000 спостереженнями та однією годиною; RSSI береться
+із зарахованого callback. Втрата сигналу та відсутність інтернету самі собою
 не роблять контейнер unhealthy. Healthcheck перевіряє свіжість основного циклу й
 обробника SQLite, а не ON/OFF. Docker ротує логи: 3 файли по 10 MB.
 
@@ -159,6 +182,26 @@ PY
 Compose за замовчуванням запускає UID 0 без capabilities, із `no-new-privileges`
 та read-only root filesystem. Це спрощує відповідність облікових даних системному
 D-Bus; `privileged`, USB passthrough і host networking не потрібні.
+
+На фізичному Linux Mint 22.3 профіль `docker-default` блокував D-Bus-запити
+`Hello` і `GetNameOwner`; у журналі ядра були `apparmor="DENIED"`.
+Тому з перевіреного серверного виправлення збережено:
+
+```yaml
+security_opt:
+  - no-new-privileges:true
+  - apparmor:unconfined
+```
+
+`apparmor:unconfined` вимикає саме AppArmor-обмеження цього контейнера, тобто
+прибирає один шар захисту. `cap_drop: ALL`, read-only filesystem, tmpfs, мережа
+Compose та відсутність privileged/USB passthrough залишаються незмінними.
+Контейнер має доступ до API системного D-Bus, дозволених політиками хоста.
+Власний вузький AppArmor-профіль може бути окремим майбутнім поліпшенням, але його
+потрібно перевіряти з BlueZ і Home Assistant; цей проєкт не встановлює профілі хоста.
+Для діагностики блокувань: `sudo journalctl -k --since '-10 min' | rg -i 'apparmor|denied'`
+(якщо `rg` не встановлено, використайте `grep -Ei`).
+
 Rootless Docker/user namespace remapping потребують окремого узгодження UID та
 політик хоста: [документація Bleak](https://bleak.readthedocs.io/en/latest/backends/linux.html#d-bus-authentication).
 Не додавайте глобальних дозволів D-Bus і не вимикайте захист хоста навмання.
@@ -214,14 +257,14 @@ GitHub Actions перевіряє Python 3.11–3.13, Compose, Docker build та
 лише в тестовій базі. Реальний сканер у цьому режимі не запускається.
 
 ```bash
-printf '%s\n' '{"present":true,"bluetooth":true,"rssi":-82}' > data/simulation.json
+printf '%s\n' '{"present":true,"bluetooth":true,"rssi":-82}' | sudo tee data/simulation.json >/dev/null
 docker compose up -d --force-recreate
 # Імітація зникнення реклами; через 45 секунд очікується OFF:
-printf '%s\n' '{"present":false,"bluetooth":true}' > data/simulation.json
+printf '%s\n' '{"present":false,"bluetooth":true}' | sudo tee data/simulation.json >/dev/null
 # Імітація несправності Bluetooth — UNKNOWN:
-printf '%s\n' '{"present":false,"bluetooth":false}' > data/simulation.json
+printf '%s\n' '{"present":false,"bluetooth":false}' | sudo tee data/simulation.json >/dev/null
 # Відновлення:
-printf '%s\n' '{"present":true,"bluetooth":true}' > data/simulation.json
+printf '%s\n' '{"present":true,"bluetooth":true}' | sudo tee data/simulation.json >/dev/null
 docker compose logs -f
 ```
 
@@ -233,12 +276,6 @@ docker compose logs -f
 
 ## Оновлення та резервна копія
 
-```bash
-git pull --ff-only
-docker compose up -d --build
-docker compose logs --tail=100
-```
-
 SQLite у режимі WAL не слід копіювати звичайним `cp` під час запису. Використовуйте
 online backup API; каталог `./backups` створіть заздалегідь:
 
@@ -248,6 +285,31 @@ docker compose exec -T ble-power-monitor python -c \
 sudo cp data/backup.sqlite3 "backups/power-$(date +%Y%m%d-%H%M%S).sqlite3"
 ```
 
+Спочатку зробіть таку копію працюючої бази. Далі, з каталогу репозиторію:
+
+```bash
+git status --short
+# Якщо є локальні зміни, збережіть і перегляньте їх перед перемиканням гілки.
+git fetch origin
+git switch main
+git merge --ff-only origin/main
+docker compose config --quiet
+docker compose build
+docker compose up -d --no-deps ble-power-monitor
+docker compose ps
+docker compose logs --tail=100 ble-power-monitor
+docker compose exec -T ble-power-monitor python healthcheck.py
+```
+
+Виконуйте команди послідовно й зупиніться, якщо будь-яка завершилася помилкою.
+Із серверної гілки `fix/ble-callback` можна перейти на `main` після інтеграції
+виправлень; `git merge --ff-only` не перезаписує розбіжності мовчки. Наявні `.env`
+і `data` залишаються на місці, схема SQLite не змінюється. На сервері без
+виправлених прав спочатку застосуйте `chown`/`chmod` з інструкції встановлення.
+Ці команди перебудовують та відтворюють лише `ble-power-monitor`; Home Assistant
+і Bluetooth-адаптер не перезапускаються. Не використовуйте `down -v`, `git clean`
+або видалення SQLite для оновлення.
+
 Для відновлення зупиніть контейнер; перемістіть поточну базу **разом із** `-wal`
 і `-shm` у резервний каталог; покладіть копію на DATABASE_PATH та запустіть контейнер.
 `.env` резервуйте окремо в захищеному місці. Репозиторій не містить токенів, `.env`,
@@ -256,7 +318,10 @@ sudo cp data/backup.sqlite3 "backups/power-$(date +%Y%m%d-%H%M%S).sqlite3"
 ## Типові проблеми й перевірка на сервері
 
 - UNKNOWN + unavailable: перевірте MAC адаптера, системний D-Bus, Powered і локальні
-  дозволи. Деталі відмов D-Bus можна перевірити в `journalctl -u bluetooth` на хості.
+  дозволи. `/debug` показує останню безпечну причину, а логи — операцію на кшталт
+  `GetNameOwner`/`GetAll`. Для `AccessDenied` перевірте також AppArmor у журналі ядра.
+- Перезапуски з PermissionError: перевірте `sudo ls -ld data` та власника файлів
+  SQLite. Для поточного Compose потрібні `root:root` і режим каталогу 700.
 - Сканер працює, але немає пакетів: звірте UUID/Major/Minor та живлення ESP32;
   перевірте RSSI. Розташуйте приймач ближче, якщо сигнал нестабільний.
 - Telegram мовчить: перевірте токен **тестового** бота, обидва Start, chat ID,
@@ -266,9 +331,19 @@ sudo cp data/backup.sqlite3 "backups/power-$(date +%Y%m%d-%H%M%S).sqlite3"
   спрацьовує при завершенні процесу.
 - Старі повідомлення після відновлення інтернету очікувані: черга зберігає порядок.
 
-На HP ProBook / Linux Mint перевірте реальне приймання реклами, роботу разом із
+За звітом оператора від 10.12.2026, серверне виправлення `acfb423` перевірено
+на HP ProBook 450 G0 / Linux Mint 22.3. ESP32 фізично вимикали приблизно на дві
+хвилини: зафіксовано OFF о 16:59:44, ON о 17:01:47 і тривалість 2 хв 3 с.
+Обидва сповіщення отримано, історія працює, помилок сканування та черги не було.
+Після переходу на callback спостерігалося 14 повідомлень за хвилину, максимальна
+пауза 15,6 с та середній RSSI −86,9 dBm. До виправлення обмеження лише
+ManufacturerData давало паузи 272,2 с і хибний OFF.
+
+Це результати перевірки серверної гілки, а не гарантія для будь-яких умов приймання.
+Довготривалий тест і повторна фізична перевірка додаткового захисту свіжості
+callbacks ще потрібні. На HP ProBook / Linux Mint перевірте приймання реклами, роботу разом із
 Home Assistant і керування LED-стрічкою. Потім вимкніть лише живлення маячка більше
-ніж на 45 секунд, поверніть його, перевірте 3 пакети, одну пару повідомлень, історію
+ніж на 45 секунд, поверніть його, перевірте 3 спостереження, одну пару повідомлень, історію
 та `/debug`. Перезапустіть лише тестовий контейнер під час OFF та перевірте UNKNOWN
 у прогалині. Перевірте роботу без інтернету, подальшу доставку обом отримувачам,
 healthcheck під час OFF і відновлення SQLite з резервної копії. Для збою сканера
@@ -280,7 +355,7 @@ healthcheck під час OFF і відновлення SQLite з резервн
 `scanner_health(healthy, monotonic, utc)`, `packet(monotonic, utc, sequence)` та
 `tick(monotonic, utc)` зі свого asyncio-циклу. Кожен метод повертає `Transition`
 або `None`; відправляйте події у вже наявні сховище й систему сповіщень.
-`sequence` має зростати лише для нових рекламних сигналів. Для перевірки OFF
+`sequence` має зростати лише для нових зарахованих спостережень. Для перевірки OFF
 спочатку перевіряйте працездатність джерела, як це робить `Service.tick`.
 
 BLE-приймач і діагностику можна використати окремо, передавши callback-и
@@ -292,3 +367,9 @@ BLE не може надійно розрізнити відсутність е�
 радіоперешкоди. OFF — результат спостереження, а не вимір напруги. Для важливих
 рішень потрібне незалежне джерело підтвердження. Реальний момент переходу може
 відрізнятися від оцінки; повідомлення про OFF затримане щонайменше на тайм-аут.
+
+API Bleak/BlueZ не надає апаратної мітки часу кожного радіопакета. Захист свіжості
+відкидає кешові знімки та callbacks без живого джерела, але не доводить надходження
+окремого фізичного пакета. Якщо доставка між двома D-Bus-з'єднаннями затримається
+більш ніж на 2 секунди, спостереження буде відкинуто консервативно. Перевірте
+діагностику під реальним навантаженням; тайм-аут 45 секунд тут не змінюється.

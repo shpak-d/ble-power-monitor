@@ -10,7 +10,7 @@ from config import Config
 from test_ble import payload
 
 PATH = "/org/bluez/hci7"
-DEVICE = PATH + "/dev_11_22_33_44_55_66"
+DEVICE = PATH + "/dev_" + Config().beacon_mac.replace(":", "_")
 
 
 class BlueZSessionTests(unittest.IsolatedAsyncioTestCase):
@@ -26,6 +26,7 @@ class BlueZSessionTests(unittest.IsolatedAsyncioTestCase):
         class Bus:
             connected = True
             handler = None
+            failure_reply = None
 
             async def connect(self):
                 return self
@@ -43,6 +44,8 @@ class BlueZSessionTests(unittest.IsolatedAsyncioTestCase):
                     body = [{PATH: {"org.bluez.Adapter1": {"Address": Config().adapter_mac, "Powered": True}},
                              DEVICE: {"org.bluez.Device1": {"ManufacturerData": payload(), "RSSI": -82}}}]
                 elif message.member == "GetAll":
+                    if self.failure_reply:
+                        return self.failure_reply
                     body = [{"Powered": True, "Discovering": True}]
                 return Message(message_type="reply", body=body)
 
@@ -54,6 +57,12 @@ class BlueZSessionTests(unittest.IsolatedAsyncioTestCase):
         class Scanner:
             def __init__(self, **kwargs):
                 self.kwargs = kwargs
+                bus.callback = kwargs["detection_callback"]
+                self.assert_filter(kwargs)
+
+            def assert_filter(self, kwargs):
+                assert kwargs["bluez"]["filters"]["DuplicateData"] is True
+                assert kwargs["bluez"]["adapter"] == "hci7"
 
             async def start(self):
                 calls.append("start")
@@ -95,10 +104,39 @@ class BlueZSessionTests(unittest.IsolatedAsyncioTestCase):
                     body=["org.bluez.Device1",changed,[]]))
             signal({"RSSI":-80})
             self.assertEqual(packets, [])
-            for _ in range(3):
-                signal({"ManufacturerData":payload()})
+            device = SimpleNamespace(address=Config().beacon_mac)
+            data = SimpleNamespace(manufacturer_data=payload(), rssi=-80)
+            signal({"ManufacturerData":payload()})
+            self.assertEqual(packets, [])  # No independent D-Bus receiver remains.
+            for mono in (1,2,3):
+                with patch("ble_monitor.time.monotonic", return_value=mono):
+                    signal({"RSSI":-80})
+                    bus.callback(device, data)
             self.assertEqual(len(packets), 3)
             self.assertEqual(monitor.diagnostics.last_rssi, -80)
+        await self.exercise(action)
+
+    async def test_cached_property_callbacks_do_not_count_as_reception(self):
+        async def action(monitor, bus, Message, packets, health):
+            for mono in (1,2,3):
+                with patch("ble_monitor.time.monotonic", return_value=mono):
+                    bus.handler(Message(message_type="signal", sender=":1.42", path=DEVICE,
+                        interface="org.freedesktop.DBus.Properties", member="PropertiesChanged",
+                        body=["org.bluez.Device1",{"Connected":False},[]]))
+                    bus.callback(SimpleNamespace(address=Config().beacon_mac),
+                        SimpleNamespace(manufacturer_data=payload(), rssi=-82))
+            self.assertEqual(packets, [])
+        await self.exercise(action)
+
+    async def test_access_denied_diagnostic_excludes_reply_body(self):
+        async def action(monitor, bus, Message, packets, health):
+            bus.failure_reply = Message(message_type="error",
+                error_name="org.freedesktop.DBus.Error.AccessDenied",body=["secret-token"])
+            self.assertFalse(await monitor.check_health())
+            self.assertIn("GetAll", monitor.diagnostics.last_error)
+            self.assertIn("AppArmor", monitor.diagnostics.last_error)
+            self.assertNotIn("secret-token", monitor.diagnostics.last_error)
+            self.assertEqual(monitor.diagnostics.errors, 1)
         await self.exercise(action)
 
     async def test_powered_off_invalidates_scanner_before_cleanup(self):

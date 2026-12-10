@@ -14,3 +14,5 @@ backups
 *.log
 .local-deps
 .tools
+*.bak
+**/*.bak

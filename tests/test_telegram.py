@@ -84,6 +84,27 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         pending = await self.db.pending(NOW.timestamp()+10)
         self.assertEqual(pending[0]["chat_id"], 1)
 
+    async def test_second_recipient_progresses_while_first_is_offline(self):
+        for key in ("first","second"):
+            await self.db.enqueue(key,key,(101,202),NOW)
+        successful = []
+        offline = True
+        async def send(chat, text):
+            if chat == 101 and offline:
+                raise TelegramError()
+            successful.append((chat,text))
+        self.api.send.side_effect = send
+        worker = Outbox(self.db,self.api)
+        await worker.step(NOW)
+        await worker.step(NOW+timedelta(seconds=1))
+        self.assertEqual(successful, [(202,"first"),(202,"second")])
+        self.assertEqual(await self.db.queue_size(), 2)
+        offline = False
+        await worker.step(NOW+timedelta(seconds=2))
+        await worker.step(NOW+timedelta(seconds=3))
+        self.assertEqual(successful[-2:], [(101,"first"),(101,"second")])
+        self.assertEqual(await self.db.queue_size(), 0)
+
     async def test_429_retry_after_and_global_pause(self):
         await self.db.enqueue("a", "first", (1,2), NOW)
         self.api.send.side_effect = TelegramError(429, 37)
