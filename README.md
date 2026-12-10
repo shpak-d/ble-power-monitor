@@ -1,0 +1,294 @@
+# ble-power-monitor
+
+Простий окремий Python-сервіс для перевірки моніторингу електропостачання через
+ESP32-C3 iBeacon. Працює на Linux із BlueZ, записує історію в SQLite та надсилає
+повідомлення українською в **окремий тестовий Telegram-бот**.
+Репозиторій і код існуючого `server-power-monitor` не використовуються та не змінюються.
+
+## Як це працює
+
+| Модуль | Призначення |
+| --- | --- |
+| `power_monitor.py` | Незалежний автомат ON / OFF / UNKNOWN; без сторонніх бібліотек, I/O і Telegram |
+| `ble_monitor.py` | Bleak, свіжі сигнали BlueZ D-Bus, повторні спроби сканування, RSSI-буфер і симуляція |
+| `database.py` | SQLite WAL, транзакції, періоди станів, відключення та постійна черга доставок |
+| `telegram_bot.py` | Невеликий async HTTP-клієнт Bot API, команди, inline-меню та доставка черги |
+| `config.py` | Читання `.env` та перевірка параметрів без виведення токена |
+| `main.py` | Запуск компонентів в одному asyncio-циклі та коректна зупинка |
+| `healthcheck.py` | Перевірка основного циклу та запису даних |
+
+BLE callback лише оновлює стан і обмежений буфер у пам'яті. Зміни стану передаються
+в окремий async-обробник. SQLite працює через `asyncio.to_thread`; повільний Telegram
+не блокує приймання пакетів. Окремих брокерів, вебсервера та фреймворку бота немає.
+
+За замовчуванням ON підтверджується трьома свіжими повідомленнями протягом 15 секунд.
+OFF визначається після 45 секунд без сигналу за працездатного сканера.
+Початкове спостереження без сигналу триває щонайменше 60 секунд.
+Після помилки Bluetooth стан стає UNKNOWN; після відновлення сканера визначення
+починається повторно з таким самим періодом спостереження.
+
+Маячок визначається за Apple Manufacturer ID `0x004C`, iBeacon prefix `02 15`, UUID,
+Major і Minor. MAC маячка потрібен лише для діагностики. `GetManagedObjects` служить
+тільки для пошуку адаптера. Дані з цього кешу й RSSI-only/Connected-only оновлення
+не зараховуються як пакети: потрібен **живий сигнал D-Bus із ManufacturerData**.
+Ідентичний payload у двох окремих рекламних сигналах є двома новими повідомленнями.
+
+Тайм-аути й тривалості поточного стану використовують monotonic; історія — UTC.
+Час OFF приблизно прив'язаний до останнього пакета, ON — до першого пакета серії
+підтвердження. Час підтвердження зберігається окремо. Сервіс не знає точного моменту
+фізичного вимкнення розетки.
+
+## Встановлення на Linux Mint 22.3
+
+Потрібні Docker Engine із Compose v2, Git і активний системний BlueZ на хості.
+Docker встановіть за [офіційною інструкцією для Ubuntu / похідних дистрибутивів](https://docs.docker.com/engine/install/ubuntu/),
+враховуючи базовий Ubuntu-реліз Linux Mint. Для фізичного Bluetooth Python на хості
+не потрібен; для запуску без контейнера потрібен Python 3.11+.
+
+```bash
+sudo apt update
+sudo apt install -y git bluez
+systemctl is-active bluetooth
+docker compose version
+git clone https://github.com/shpak-d/ble-power-monitor.git
+cd ble-power-monitor
+cp .env.example .env
+mkdir -p data backups
+chmod 700 data backups
+chmod 600 .env
+```
+
+Адаптер CSR8510A10 з MAC `00:1A:7D:DA:71:13` має бути вже увімкнений на хості.
+Не вимикайте його й не перезапускайте Bluetooth заради цього сервісу: він спільний
+із Home Assistant. Сервіс не виконує pairing, connect, rfkill або reset адаптера.
+
+## Telegram і .env
+
+Створіть **нового тестового** бота через [@BotFather](https://t.me/BotFather).
+Обидва отримувачі мають відкрити саме цього бота й натиснути Start.
+Заповніть локальний `.env`:
+
+```dotenv
+BOT_TOKEN=<токен нового тестового бота>
+ADMIN_CHAT_ID=<ID приватного чату адміністратора>
+USER_CHAT_ID=<ID другого отримувача>
+```
+
+Адміністратор має доступ до `/debug` лише зі свого приватного чату й власного
+Telegram-акаунта. Решта команд перевіряють дозволений chat ID. Довільні користувачі
+не можуть підписатися через `/start`. Повторювані chat ID об'єднуються.
+Не передавайте токен у Git чи командному рядку; редагуйте `.env` локально.
+
+Усі параметри наведено в `.env.example`:
+
+| Параметр | Типове значення / значення |
+| --- | --- |
+| `TZ` | `Europe/Kyiv`, календарна статистика і час повідомлень |
+| `BLE_ADAPTER_MAC` | `00:1A:7D:DA:71:13`, адаптер вибирається за MAC, не за номером hci |
+| `BEACON_MAC` | `3C:0F:02:A5:4C:8A`, діагностика |
+| `BEACON_UUID` | `b62a7521-48d3-4e91-a683-10c82056e902` |
+| `BEACON_MAJOR`, `BEACON_MINOR` | `1`, `1` |
+| `POWER_OFF_TIMEOUT_SECONDS` | `45` |
+| `POWER_ON_PACKET_COUNT` | `3` |
+| `POWER_ON_WINDOW_SECONDS` | `15` |
+| `STARTUP_GRACE_SECONDS` | `60` |
+| `CHECK_INTERVAL_SECONDS` | `1` |
+| `DATABASE_PATH` | `/data/power-monitor.sqlite3` |
+| `LOG_LEVEL` | `INFO` |
+| `TEST_MODE` | `false`; `true` повністю вимикає реальні BLE та Telegram |
+| `SIMULATION_FILE` | `/data/simulation.json` |
+| `HEALTH_PATH` | `/tmp/ble-power-monitor-health.json` |
+| `SCAN_RETRY_MAX_SECONDS` | `60`, максимальна затримка повторного сканування |
+| `TELEGRAM_RETRY_MAX_SECONDS` | `300`, межа backoff; `retry_after` може бути довшим |
+
+Пропуски 13–30 секунд при цих налаштуваннях не створюють OFF. Для штатної роботи
+не скорочуйте тайм-аут нижче фактично виміряних пауз приймання (до 13,4 секунди).
+
+## Запуск і діагностика
+
+```bash
+docker compose config --quiet
+docker compose build
+docker compose run --rm ble-power-monitor python main.py --check-config
+docker compose up -d
+docker compose ps
+docker compose logs -f --tail=100
+docker compose exec ble-power-monitor python healthcheck.py
+```
+
+Команди: `/start`, `/help`, `/status`, `/today`, `/week`, `/month`, `/history`, `/debug`.
+Inline-меню: стан, сьогодні, тиждень, місяць, історія. `/debug` показує стан адаптера
+та сканера, останній пакет, RSSI min/max/avg, кількість пакетів за хвилину, максимальну
+паузу, помилки сканування, чергу доставок і uptime. Буфер обмежено 20000 пакетами
+та однією годиною; якщо RSSI у сигналі відсутній, використовується останній RSSI цього
+пристрою в поточному сеансі. Втрата сигналу та відсутність інтернету самі собою
+не роблять контейнер unhealthy. Healthcheck перевіряє свіжість основного циклу й
+обробника SQLite, а не ON/OFF. Docker ротує логи: 3 файли по 10 MB.
+
+Початкове повідомлення повідомляє UNKNOWN і початок спостереження; наступне —
+визначений стан. Це не вигадані події відновлення чи зникнення світла.
+Тривалість із невідомим початком показується як «невідомо».
+
+### Доступ до BlueZ через D-Bus
+
+```bash
+test -S /run/dbus/system_bus_socket
+bluetoothctl list
+bluetoothctl show 00:1A:7D:DA:71:13
+busctl --system tree org.bluez
+docker compose exec -T ble-power-monitor python - <<'PY'
+import asyncio
+from dbus_fast import BusType
+from dbus_fast.aio import MessageBus
+async def probe():
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    print("System D-Bus: connected")
+    bus.disconnect()
+asyncio.run(probe())
+PY
+```
+
+Сокет хоста монтується в контейнер. `:ro` захищає mount від файлових змін, але
+не забороняє D-Bus-запити через сокет. Типова [політика BlueZ](https://github.com/bluez/bluez/blob/master/src/bluetooth.conf)
+дозволяє звернення до `org.bluez`; локальні правила хоста можуть бути суворішими.
+Перевіряються `GetManagedObjects`, `Properties.GetAll`, підписка на сигнали,
+`SetDiscoveryFilter`, `StartDiscovery` та звільнення власного сеансу `StopDiscovery`.
+Остання операція звільняє лише сеанс цього клієнта; за [API BlueZ](https://bluez.readthedocs.io/en/latest/adapter-api/)
+виявлення спільне між клієнтами.
+
+Compose за замовчуванням запускає UID 0 без capabilities, із `no-new-privileges`
+та read-only root filesystem. Це спрощує відповідність облікових даних системному
+D-Bus; `privileged`, USB passthrough і host networking не потрібні.
+Rootless Docker/user namespace remapping потребують окремого узгодження UID та
+політик хоста: [документація Bleak](https://bleak.readthedocs.io/en/latest/backends/linux.html#d-bus-authentication).
+Не додавайте глобальних дозволів D-Bus і не вимикайте захист хоста навмання.
+Змінювати політики вже працюючого сервера слід лише після перевірки конкретного
+`AccessDenied`, узгодивши це з роботою Home Assistant.
+
+## Перезапуск, доставка та статистика
+
+Перехід, поточний стан та повідомлення для отримувачів записуються в одній
+транзакції SQLite. Кожна доставка має власні attempts, next_attempt і delivered_at.
+Для кожного отримувача надсилається лише найстаріше недоставлене повідомлення;
+помилка одного отримувача не скасовує доставку іншому. HTTP 429 враховує
+`retry_after`, решта помилок — обмежений exponential backoff. Недоставлені повідомлення
+зберігаються до успішної доставки, включно з помилками на кшталт блокування бота.
+Виправте доступ отримувача; стан черги доступний через `/debug`.
+
+Після запуску база завантажується, попередній підтверджений період закривається
+на останньому збереженому heartbeat (раз на 5 секунд), а прогалина позначається
+UNKNOWN. Поточний стан визначається заново. Відкрите відключення зберігає один ID
+через перезапуски; прогалини не створюють повторних відключень. Його справжня
+тривалість після UNKNOWN не вважається відомою. Заборонено запускати два екземпляри
+на одній базі — це перевіряється файловим блокуванням.
+
+У статистиці ON/OFF/UNKNOWN — лише час, охоплений спостереженнями з бази.
+Періоди обрізаються до меж місцевого дня, календарного тижня (понеділок) чи місяця,
+включно з переходом літнього часу. Кількість — унікальні відключення, що мають
+OFF-спостереження всередині періоду. Найдовше — безперервно спостережений OFF у
+межах вибраного періоду. Середнє — повна тривалість відключень, завершених у періоді,
+для яких відомі обидві межі й не було UNKNOWN. Час до першого встановлення сервісу
+не включається в статистику.
+
+Telegram не гарантує exactly-once: якщо сервер прийняв повідомлення, а відповідь
+загубилась або процес упав до запису delivered_at, повторна доставка можлива.
+Локально одна подія з тим самим event_id записується один раз.
+
+## Тести та симуляція
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
+
+Тести не звертаються до фізичного Bluetooth чи реального Telegram API.
+GitHub Actions перевіряє Python 3.11–3.13, Compose, Docker build та запуск симуляції.
+
+Для ручної симуляції на Linux-хості можна використати той самий Compose, змінивши
+в `.env` `TEST_MODE=true`. База автоматично отримає суфікс `.test`, наприклад
+`/data/power-monitor.test.sqlite3`. Навіть заданий справжній BOT_TOKEN не активує
+мережу в TEST_MODE. Telegram-команди перевіряються автоматичними тестами;
+під час симуляції повідомлення друкуються в лог і позначаються як доставлені
+лише в тестовій базі. Реальний сканер у цьому режимі не запускається.
+
+```bash
+printf '%s\n' '{"present":true,"bluetooth":true,"rssi":-82}' > data/simulation.json
+docker compose up -d --force-recreate
+# Імітація зникнення реклами; через 45 секунд очікується OFF:
+printf '%s\n' '{"present":false,"bluetooth":true}' > data/simulation.json
+# Імітація несправності Bluetooth — UNKNOWN:
+printf '%s\n' '{"present":false,"bluetooth":false}' > data/simulation.json
+# Відновлення:
+printf '%s\n' '{"present":true,"bluetooth":true}' > data/simulation.json
+docker compose logs -f
+```
+
+Якщо Docker/BlueZ відсутні (наприклад Windows), симуляцію можна запустити напряму:
+у `.env` задайте `TEST_MODE=true`, `DATABASE_PATH=./data/power-monitor.sqlite3`,
+`SIMULATION_FILE=./data/simulation.json`, `HEALTH_PATH=./data/health.json`.
+`python main.py --run-seconds 70` зупиниться автоматично. Не копіюйте тестову базу
+в робочу. Для повернення до BLE змініть `TEST_MODE=false` і відтворіть контейнер.
+
+## Оновлення та резервна копія
+
+```bash
+git pull --ff-only
+docker compose up -d --build
+docker compose logs --tail=100
+```
+
+SQLite у режимі WAL не слід копіювати звичайним `cp` під час запису. Використовуйте
+online backup API; каталог `./backups` створіть заздалегідь:
+
+```bash
+docker compose exec -T ble-power-monitor python -c \
+  'import os,sqlite3; s=sqlite3.connect(os.environ["DATABASE_PATH"]); d=sqlite3.connect("/data/backup.sqlite3"); s.backup(d); d.close(); s.close()'
+sudo cp data/backup.sqlite3 "backups/power-$(date +%Y%m%d-%H%M%S).sqlite3"
+```
+
+Для відновлення зупиніть контейнер; перемістіть поточну базу **разом із** `-wal`
+і `-shm` у резервний каталог; покладіть копію на DATABASE_PATH та запустіть контейнер.
+`.env` резервуйте окремо в захищеному місці. Репозиторій не містить токенів, `.env`,
+історії, баз даних, локальних інструментів чи віртуального середовища.
+
+## Типові проблеми й перевірка на сервері
+
+- UNKNOWN + unavailable: перевірте MAC адаптера, системний D-Bus, Powered і локальні
+  дозволи. Деталі відмов D-Bus можна перевірити в `journalctl -u bluetooth` на хості.
+- Сканер працює, але немає пакетів: звірте UUID/Major/Minor та живлення ESP32;
+  перевірте RSSI. Розташуйте приймач ближче, якщо сигнал нестабільний.
+- Telegram мовчить: перевірте токен **тестового** бота, обидва Start, chat ID,
+  інтернет і `/debug`. Переконайтеся, що `TEST_MODE=false`.
+- Unhealthy: перевірте доступність диска, права на `/data`, вільне місце та логи.
+  Docker healthcheck сам не перезапускає unhealthy-контейнери; restart policy
+  спрацьовує при завершенні процесу.
+- Старі повідомлення після відновлення інтернету очікувані: черга зберігає порядок.
+
+На HP ProBook / Linux Mint перевірте реальне приймання реклами, роботу разом із
+Home Assistant і керування LED-стрічкою. Потім вимкніть лише живлення маячка більше
+ніж на 45 секунд, поверніть його, перевірте 3 пакети, одну пару повідомлень, історію
+та `/debug`. Перезапустіть лише тестовий контейнер під час OFF та перевірте UNKNOWN
+у прогалині. Перевірте роботу без інтернету, подальшу доставку обом отримувачам,
+healthcheck під час OFF і відновлення SQLite з резервної копії. Для збою сканера
+використовуйте симуляцію: не вимикайте спільний Bluetooth і Home Assistant.
+
+## Майбутня інтеграція з server-power-monitor
+
+Імпортуйте `PowerMonitor` і `State` з `power_monitor.py`. Викликайте
+`scanner_health(healthy, monotonic, utc)`, `packet(monotonic, utc, sequence)` та
+`tick(monotonic, utc)` зі свого asyncio-циклу. Кожен метод повертає `Transition`
+або `None`; відправляйте події у вже наявні сховище й систему сповіщень.
+`sequence` має зростати лише для нових рекламних сигналів. Для перевірки OFF
+спочатку перевіряйте працездатність джерела, як це робить `Service.tick`.
+
+BLE-приймач і діагностику можна використати окремо, передавши callback-и
+`on_packet`/`on_health` у `BLEMonitor`. `main.py` і тестовий Telegram-клієнт
+переносити не обов'язково. Узгодьте формат подій і схему БД окремою зміною після
+тестів цього репозиторію; автоматичної міграції існуючого бота тут немає.
+
+BLE не може надійно розрізнити відсутність електроенергії, несправний ESP32 і
+радіоперешкоди. OFF — результат спостереження, а не вимір напруги. Для важливих
+рішень потрібне незалежне джерело підтвердження. Реальний момент переходу може
+відрізнятися від оцінки; повідомлення про OFF затримане щонайменше на тайм-аут.

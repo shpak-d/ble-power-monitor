@@ -1,0 +1,30 @@
+services:
+  ble-power-monitor:
+    build: .
+    container_name: ble-power-monitor
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DBUS_SYSTEM_BUS_ADDRESS: unix:path=/run/dbus/system_bus_socket
+    volumes:
+      - ./data:/data
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    stop_grace_period: 20s
+    healthcheck:
+      test: [CMD, python, healthcheck.py]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
