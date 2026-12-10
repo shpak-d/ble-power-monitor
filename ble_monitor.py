@@ -111,6 +111,34 @@ class BLEMonitor:
         self.diagnostics.packet(mono, utc, self._rssi.get(path), mac)
         self.on_packet(mono, utc, self.sequence)
 
+    def detection_callback(self, device, data):
+        if not self._accept or not self._health:
+            return
+
+        if device.address.upper() != self.config.beacon_mac:
+            return
+
+        if not matches_beacon(
+            data.manufacturer_data,
+            self.config.beacon_uuid,
+            self.config.beacon_major,
+            self.config.beacon_minor
+        ):
+            return
+
+        mono = time.monotonic()
+        utc = datetime.now(timezone.utc)
+
+        if self.diagnostics.last_mono is not None:
+            if mono - self.diagnostics.last_mono < 0.3:
+                return
+
+        self.sequence += 1
+        self.diagnostics.packet(
+            mono, utc, data.rssi, device.address
+        )
+        self.on_packet(mono, utc, self.sequence)
+
     async def run(self, stop: asyncio.Event):
         delay = min(1.0, self.config.scan_retry_max)
         while not stop.is_set():
@@ -168,12 +196,12 @@ class BLEMonitor:
                         self.health(False)
                         self._failed.set()
                 if interface == "org.bluez.Device1":
-                    self.advertisement(message.path, changed)
+                    pass
             elif message.interface == "org.freedesktop.DBus.ObjectManager":
                 if message.member == "InterfacesAdded":
                     path, interfaces = unpack_variants(message.body)
                     if "org.bluez.Device1" in interfaces:
-                        self.advertisement(path, interfaces["org.bluez.Device1"])
+                        pass
                 elif message.member == "InterfacesRemoved" and message.body[0] == self._adapter_path:
                     self.health(False)
                     self._failed.set()
@@ -201,7 +229,9 @@ class BLEMonitor:
                 if interfaces.get("org.bluez.Adapter1", {}).get("Address", "").upper() == self.config.adapter_mac), None)
             if not self._adapter_path or not adapters[self._adapter_path]["org.bluez.Adapter1"].get("Powered"):
                 raise RuntimeError("Configured adapter unavailable or powered off")
-            scanner = BleakScanner(bluez={"adapter": self._adapter_path.rsplit("/", 1)[-1],
+            scanner = BleakScanner(
+                detection_callback=self.detection_callback,
+                bluez={"adapter": self._adapter_path.rsplit("/", 1)[-1],
                                          "filters": {"DuplicateData": True}})
             await asyncio.wait_for(scanner.start(), timeout=15)
             if self._failed.is_set():

@@ -13,6 +13,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - apparmor:unconfined
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
