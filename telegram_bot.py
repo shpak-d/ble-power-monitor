@@ -38,17 +38,17 @@ def local_time(value, zone):
     return value.astimezone(zone).strftime("%d.%m.%Y %H:%M:%S") if value else "невідомо"
 
 
-def transition_messages(event, zone):
+def transition_messages(event, zone, *, hybrid=False):
     if event.state == State.UNKNOWN:
-        return []  # The scanner health message is queued separately.
+        return ["⚠️ Стан електропостачання невідомий: помилка каналів моніторингу."] if hybrid and event.reason == "monitor_error" else []
     if event.reason == "observation":
         return [f"ℹ️ Поточний визначений стан\n\n{NAMES[event.state]}\n"
                 f"Спостереження з: {local_time(event.effective_at, zone)}\n"
                 "Час початку та попередня тривалість невідомі."]
     if event.state == State.OFF:
         return [f"🔴 Електроенергія відсутня\n\n🕒 Відключено: ~{local_time(event.effective_at, zone)}\n"
-                f"⏱ Світло було: {duration(event.previous_seconds)}\n\n"
-                "Оцінка за BLE: можливі несправність маячка або радіоперешкоди."]
+                f"⏱ Світло було: {duration(event.previous_seconds)}\n\n" +
+                ("" if hybrid else "Оцінка за BLE: можливі несправність маячка або радіоперешкоди.")]
     return [f"🟢 Електроенергію відновлено\n\n🕒 Відновлено: ~{local_time(event.effective_at, zone)}\n"
             f"⏱ Світла не було: {duration(event.previous_seconds)}"]
 
@@ -157,8 +157,8 @@ class TelegramBot:
             m = self.monitor
             return (f"{NAMES[m.state]}\nТривалість: {duration(m.duration(mono))}\n"
                     f"Спостерігається з: {local_time(m.since, self.config.zone)}\n"
-                    f"Підтверджено: {local_time(m.confirmed_at, self.config.zone)}\n"
-                    "ON/OFF визначаються за BLE; час переходів приблизний.")
+                    f"Підтверджено: {local_time(m.confirmed_at, self.config.zone)}\n" +
+                    ("ON/OFF визначаються за Wi-Fi + BLE; час переходів приблизний." if hasattr(m, "debug_text") else "ON/OFF визначаються за BLE; час переходів приблизний."))
         if command in ("today", "week", "month"):
             start, end = period_bounds(command, now, self.config.zone)
             stats = await self.db.statistics(start, end, now)
@@ -192,7 +192,7 @@ class TelegramBot:
                     f"Помилок сканування: {d['errors']}\nУ черзі доставок: {await self.db.queue_size()}\n"
                     f"Час роботи: {duration(mono-self.started)}\nMAC маячка: {d['mac'] or 'невідомо'}\n"
                     f"Очікуваний MAC (діагностика): {self.config.beacon_mac}\n"
-                    "RSSI-буфер: останні 20000 пакетів, не більше години.")
+                    "RSSI-буфер: останні 20000 пакетів, не більше години.") + (self.monitor.debug_text(mono) if hasattr(self.monitor, "debug_text") else "")
         return "Невідома команда. /help"
 
     async def handle_update(self, update):
